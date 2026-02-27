@@ -1,0 +1,361 @@
+﻿@{
+    ViewData["Title"] = "Voice to Text (Whisper)";
+}
+
+<div class="container mt-5">
+    <h2 class="mb-4">Speak → Transcribe with Whisper</h2>
+
+    <div class="mb-3">
+        <button id="btnStart" class="btn btn-primary">Start Recording</button>
+        <button id="btnStop" class="btn btn-danger" disabled>Stop & Transcribe</button>
+    </div>
+
+    <div id="status" class="alert alert-info">Ready (speak clearly for 10–30 seconds)</div>
+
+    <div class="card">
+        <div class="card-body">
+            <h5>Transcription:</h5>
+            <pre id="result" class="bg-light p-3" style="min-height: 180px; white-space: pre-wrap; font-family: monospace;"></pre>
+        </div>
+    </div>
+
+    <div class="mt-3">
+        <small id="debugInfo" class="text-muted">Debug info will appear here</small>
+    </div>
+</div>
+
+@* @section Scripts {
+    <script>
+        let mediaRecorder;
+        let audioChunks = [];
+        let audioBlob = null;
+        const status = document.getElementById('status');
+        const result = document.getElementById('result');
+        const debugInfo = document.getElementById('debugInfo');
+        const btnStart = document.getElementById('btnStart');
+        const btnStop = document.getElementById('btnStop');
+
+        btnStart.onclick = async () => {
+            try {
+                // Request microphone access
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+                // ───────────────────────────────────────────────────────────────
+                // Force higher gain / disable auto-processing (critical for Edge)
+                // ───────────────────────────────────────────────────────────────
+                const audioTracks = stream.getAudioTracks();
+                if (audioTracks.length > 0) {
+                    const track = audioTracks[0];
+                    const settings = track.getSettings();
+                    console.log('Original mic settings:', settings);
+
+                    try {
+                        await track.applyConstraints({
+                            volume: 1.0,              // max volume (may not always apply)
+                            autoGainControl: false,   // disable AGC (Edge often over-suppresses)
+                            noiseSuppression: false,  // disable NS (can kill quiet voice)
+                            echoCancellation: false   // disable EC (sometimes mutes input)
+                        });
+                        console.log('Applied gain constraints successfully');
+                    } catch (constraintErr) {
+                        console.warn('Could not apply constraints (normal in some devices):', constraintErr);
+                    }
+                } else {
+                    console.warn('No audio track found in stream');
+                }
+
+                // ───────────────────────────────────────────────────────────────
+                // Oscillator hack to keep track "active" (prevents silent stream)
+                // ───────────────────────────────────────────────────────────────
+                const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                const oscillator = audioCtx.createOscillator();
+                oscillator.frequency.setValueAtTime(20000, audioCtx.currentTime); // inaudible
+                const gainNode = audioCtx.createGain();
+                gainNode.gain.value = 0; // silent
+                oscillator.connect(gainNode);
+                gainNode.connect(audioCtx.destination);
+                oscillator.start();
+
+                const dest = audioCtx.createMediaStreamDestination();
+                gainNode.connect(dest);
+                const silentTrack = dest.stream.getAudioTracks()[0];
+                stream.addTrack(silentTrack);
+
+                // ───────────────────────────────────────────────────────────────
+                // Choose mimeType
+                // ───────────────────────────────────────────────────────────────
+                let mimeType = 'audio/webm;codecs=opus';
+                if (!MediaRecorder.isTypeSupported(mimeType)) {
+                    mimeType = 'audio/webm';
+                    console.warn('Opus not supported → fallback to generic webm');
+                }
+                if (!MediaRecorder.isTypeSupported(mimeType)) {
+                    status.textContent = 'Browser does not support audio recording';
+                    status.className = 'alert alert-danger';
+                    return;
+                }
+                console.log(`Using mimeType: ${mimeType}`);
+
+                mediaRecorder = new MediaRecorder(stream, { mimeType });
+
+                mediaRecorder.ondataavailable = e => {
+                    if (e.data.size > 0) {
+                        audioChunks.push(e.data);
+                        console.log(`Chunk received: ${e.data.size} bytes`);
+                    } else {
+                        console.log('Empty chunk');
+                    }
+                };
+
+                mediaRecorder.onstop = async () => {
+                    if (audioChunks.length === 0) {
+                        status.textContent = 'No audio captured. Try: louder voice, closer mic, or restart browser.';
+                        status.className = 'alert alert-warning';
+                        btnStart.disabled = false;
+                        btnStop.disabled = true;
+                        return;
+                    }
+
+                    audioBlob = new Blob(audioChunks, { type: mimeType });
+                    audioChunks = [];
+
+                    const approxSec = Math.round(audioBlob.size / 20000);
+                    debugInfo.textContent = `Recorded ~${approxSec} sec (${audioBlob.size} bytes) – mime: ${mimeType}`;
+
+                    // If blob is too small, warn user
+                    if (audioBlob.size < 10000) {
+                        status.textContent = 'Recording too quiet/short – speak much louder next time';
+                        status.className = 'alert alert-warning';
+                    }
+
+                    status.textContent = 'Sending to server...';
+                    status.className = 'alert alert-warning';
+
+                    const formData = new FormData();
+                    formData.append('audio_file', audioBlob, 'recording.webm');
+
+                    try {
+                        const response = await fetch('/Home/Transcribe', {
+                            method: 'POST',
+                            body: formData
+                        });
+
+                        console.log('Server status:', response.status, response.statusText);
+
+                        if (!response.ok) {
+                            const errText = await response.text();
+                            throw new Error(`Server ${response.status}: ${errText}`);
+                        }
+
+                        const raw = await response.text();
+                        console.log('RAW RESPONSE FROM SERVER:', raw);
+
+                        let displayText = raw.trim();
+
+                        try {
+                            const data = JSON.parse(raw);
+                            displayText = data.text || data.transcription || data.result || displayText;
+                            console.log('Parsed JSON text:', displayText);
+                        } catch (e) {
+                            console.log('Using raw text (not JSON):', displayText);
+                        }
+
+                        result.textContent = displayText || '(empty – speak louder or check mic)';
+                        status.textContent = displayText ? 'Done!' : 'Done – no text detected (try louder speech)';
+                        status.className = displayText ? 'alert alert-success' : 'alert alert-warning';
+                    } catch (err) {
+                        console.error('Error:', err);
+                        status.textContent = 'Error: ' + err.message;
+                        status.className = 'alert alert-danger';
+                        result.textContent = 'Failed – see console';
+                    }
+                };
+
+                mediaRecorder.start(100); // 100 ms chunks – helps Edge/Brave
+
+                status.textContent = 'Recording... Speak LOUDLY & clearly now';
+                status.className = 'alert alert-danger';
+                btnStart.disabled = true;
+                btnStop.disabled = false;
+            } catch (err) {
+                status.textContent = 'Mic access failed: ' + err.message;
+                status.className = 'alert alert-danger';
+            }
+        };
+
+        btnStop.onclick = () => {
+            if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+                mediaRecorder.stop();
+                mediaRecorder.stream.getTracks().forEach(track => track.stop());
+                btnStart.disabled = false;
+                btnStop.disabled = true;
+                status.textContent = 'Stopped – processing...';
+            }
+        };
+    </script>
+} *@
+
+@section Scripts {
+    <script>
+        let mediaRecorder;
+        let audioChunks = [];
+        let audioBlob = null;
+        const status = document.getElementById('status');
+        const result = document.getElementById('result');
+        const debugInfo = document.getElementById('debugInfo');
+        const btnStart = document.getElementById('btnStart');
+        const btnStop = document.getElementById('btnStop');
+
+        // Simple browser detection for hack compatibility
+        const isFirefox = navigator.userAgent.toLowerCase().indexOf('firefox') > -1;
+
+        btnStart.onclick = async () => {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+                // Force gain constraints (helps Edge/Brave suppression)
+                const audioTracks = stream.getAudioTracks();
+                if (audioTracks.length > 0) {
+                    const track = audioTracks[0];
+                    const settings = track.getSettings();
+                    console.log('Original mic settings:', settings);
+                    try {
+                        await track.applyConstraints({
+                            volume: 1.0,
+                            autoGainControl: false,
+                            noiseSuppression: false,
+                            echoCancellation: false
+                        });
+                        console.log('Applied gain constraints');
+                    } catch (err) {
+                        console.warn('Gain constraints not applied:', err);
+                    }
+                }
+
+                // ───────────────────────────────────────────────────────────────
+                // Oscillator hack ONLY for non-Firefox browsers
+                // ───────────────────────────────────────────────────────────────
+                let boostedStream = stream;
+                if (!isFirefox) {
+                    console.log('Applying silent track hack (non-Firefox browser)');
+                    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                    const oscillator = audioCtx.createOscillator();
+                    oscillator.frequency.setValueAtTime(20000, audioCtx.currentTime);
+                    const gainNode = audioCtx.createGain();
+                    gainNode.gain.value = 0;
+                    oscillator.connect(gainNode);
+                    gainNode.connect(audioCtx.destination);
+                    oscillator.start();
+
+                    const dest = audioCtx.createMediaStreamDestination();
+                    gainNode.connect(dest);
+                    const silentTrack = dest.stream.getAudioTracks()[0];
+                    stream.addTrack(silentTrack);
+                } else {
+                    console.log('Firefox detected – skipping silent track hack');
+                }
+
+                // mimeType selection
+                let mimeType = 'audio/webm;codecs=opus';
+                if (!MediaRecorder.isTypeSupported(mimeType)) {
+                    mimeType = 'audio/webm';
+                    console.warn('Opus not supported → fallback');
+                }
+                if (!MediaRecorder.isTypeSupported(mimeType)) {
+                    status.textContent = 'No supported recording format';
+                    status.className = 'alert alert-danger';
+                    return;
+                }
+                console.log(`Using mimeType: ${mimeType}`);
+
+                mediaRecorder = new MediaRecorder(stream, { mimeType });
+
+                mediaRecorder.ondataavailable = e => {
+                    if (e.data.size > 0) {
+                        audioChunks.push(e.data);
+                        console.log(`Chunk: ${e.data.size} bytes`);
+                    } else {
+                        console.log('Empty chunk');
+                    }
+                };
+
+                mediaRecorder.onstop = async () => {
+                    if (audioChunks.length === 0) {
+                        status.textContent = 'No audio captured – try louder/longer';
+                        status.className = 'alert alert-warning';
+                        btnStart.disabled = false;
+                        btnStop.disabled = true;
+                        return;
+                    }
+
+                    audioBlob = new Blob(audioChunks, { type: mimeType });
+                    audioChunks = [];
+
+                    const approxSec = Math.round(audioBlob.size / 20000);
+                    debugInfo.textContent = `Recorded ~${approxSec} sec (${audioBlob.size} bytes) – mime: ${mimeType}`;
+
+                    status.textContent = 'Sending...';
+                    status.className = 'alert alert-warning';
+
+                    const formData = new FormData();
+                    formData.append('audio_file', audioBlob, 'recording.webm');
+
+                    try {
+                        const response = await fetch('/Home/Transcribe', {
+                            method: 'POST',
+                            body: formData
+                        });
+
+                        console.log('Server status:', response.status);
+
+                        if (!response.ok) {
+                            const errText = await response.text();
+                            throw new Error(`Server ${response.status}: ${errText}`);
+                        }
+
+                        const raw = await response.text();
+                        console.log('RAW RESPONSE FROM SERVER:', raw);
+
+                        let displayText = raw.trim();
+                        try {
+                            const data = JSON.parse(raw);
+                            displayText = data.text || data.transcription || data.result || displayText;
+                            console.log('Parsed JSON text:', displayText);
+                        } catch (e) {
+                            console.log('Using raw text (not JSON):', displayText);
+                        }
+
+                        result.textContent = displayText || '(empty – check mic volume)';
+                        status.textContent = displayText ? 'Done!' : 'Done – no text (try louder)';
+                        status.className = displayText ? 'alert alert-success' : 'alert alert-warning';
+                    } catch (err) {
+                        console.error('Error:', err);
+                        status.textContent = 'Error: ' + err.message;
+                        status.className = 'alert alert-danger';
+                        result.textContent = 'Failed – see console';
+                    }
+                };
+
+                mediaRecorder.start(100); // 100 ms chunks – helps Edge/Brave
+
+                status.textContent = 'Recording... Speak clearly & loudly now';
+                status.className = 'alert alert-danger';
+                btnStart.disabled = true;
+                btnStop.disabled = false;
+            } catch (err) {
+                status.textContent = 'Mic access failed: ' + err.message;
+                status.className = 'alert alert-danger';
+            }
+        };
+
+        btnStop.onclick = () => {
+            if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+                mediaRecorder.stop();
+                mediaRecorder.stream.getTracks().forEach(track => track.stop());
+                btnStart.disabled = false;
+                btnStop.disabled = true;
+                status.textContent = 'Stopped – processing...';
+            }
+        };
+    </script>
+}
